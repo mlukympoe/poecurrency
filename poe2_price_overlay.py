@@ -43,6 +43,7 @@ TOOLTIP_BOX = (900, 700)         # oblast kolem kurzoru, kde se hleda tooltip (s
 MIN_LIST_MATCHES = 3             # kolik ruznych znamych nazvu musi byt na obrazovce, aby se to brelo jako seznam
 LIST_EVERY_S = 1.5               # jak casto se levne porovna obrazovka (OCR bezi jen pri zmene)
 SIG_EPS = 3.0                    # citlivost na zmenu obrazovky (vyssi = mene OCR)
+STOP_NAMES = {"verisium"}         # nazvy, ktere se nemaji nikdy zobrazovat (napr. nazev zony na mape)
 MATCH_CUTOFF = 0.86              # prisnost shody nazvu (0-1)
 TESSERACT_CMD = None             # None = najde sam (slozka tesseract vedle programu, pak Program Files)
 # ----------------------------------------------------------------------------
@@ -157,37 +158,67 @@ class Prices:
 
 
 # ------------------------------------------------------------------ OCR + SHODA
+ROMAN = {"i", "ii", "iii", "iv", "v"}
+
+
 def norm(s):
     s = s.lower().replace("’", "'").replace("`", "'")
     s = re.sub(r"^\W*\d+\s*x\s+", "", s)          # "6x Armourer's ..." -> "armourer's ..."
-    return re.sub(r"[^a-z' .…-]", "", s).strip()
+    return re.sub(r"[^a-z0-9'.()…-]+", " ", s).strip()
 
 
-def match_name(text, names, cutoff=MATCH_CUTOFF):
+def match_name(text, names, cutoff=MATCH_CUTOFF, one_word_exact=True):
+    """Najde nazev v textu z OCR. Snese sum z ikon/poctu kusu na zacatku a rimske cislice (II, III)."""
+    names = [n for n in names if n not in STOP_NAMES]
+    match_name.score = 0.0
     t = norm(text)
     trunc = t.endswith("...") or t.endswith("…")
     t = t.rstrip(".… ")
-    if len(t) < 5:
+    toks = [w for w in t.split() if w not in ROMAN]
+    if len(" ".join(toks)) < 5:
         return None
-    if trunc:
-        best, best_r = None, cutoff
-        for n in names:
-            r = difflib.SequenceMatcher(None, t, n[:len(t)]).ratio()
-            if r >= best_r:
-                best, best_r = n, r
+    clean = " ".join(toks)
+    # 1) presny nazev uvnitr textu (nejdelsi vyhrava: "greater exalted orb" pred "exalted orb")
+    padded = f" {clean} "
+    hits = [n for n in names if n not in STOP_NAMES and f" {n} " in padded and (" " in n or n == clean)]
+    if hits:
+        best = max(hits, key=len)
+        match_name.score = 1.0 + 0.01 * len(best)
         return best
-    m = difflib.get_close_matches(t, names, 1, cutoff)
-    return m[0] if m else None
+    # 2) priblizna shoda; zkusi i bez 1-2 uvodnich "smeti" slov
+    best, best_r = None, cutoff
+    for k in range(0, min(3, len(toks))):
+        v = " ".join(toks[k:])
+        if len(v) < 5:
+            break
+        if trunc:
+            for n in names:
+                r = difflib.SequenceMatcher(None, v, n[:len(v)]).ratio()
+                if r >= best_r:
+                    best, best_r = n, r
+        else:
+            for n in difflib.get_close_matches(v, names, 3, cutoff):
+                r = difflib.SequenceMatcher(None, v, n).ratio()
+                if r >= best_r:
+                    best, best_r = n, r
+        if best:
+            break
+    match_name.score = best_r if best else 0.0
+    return best
 
 
-def ocr_lines(img, scale=2):
-    """Vrati [(text, x, y, w, h)] v souradnicich puvodniho obrazku."""
+def ocr_lines(img, scale=2, thr=None):
+    """Vrati [(text, x, y, w, h)] v souradnicich puvodniho obrazku.
+    thr=None: automaticky kontrast; thr=cislo: svetly text (jas > thr) na cerne, zbytek bile."""
     import pytesseract
     from PIL import ImageOps, ImageStat
     g = ImageOps.grayscale(img)
-    if ImageStat.Stat(g).mean[0] < 128:           # svetly text na tmavem -> invertovat
-        g = ImageOps.invert(g)
-    g = ImageOps.autocontrast(g)
+    if thr is not None:
+        g = g.point(lambda v: 0 if v > thr else 255)
+    else:
+        if ImageStat.Stat(g).mean[0] < 128:           # svetly text na tmavem -> invertovat
+            g = ImageOps.invert(g)
+        g = ImageOps.autocontrast(g)
     g = g.resize((g.width * scale, g.height * scale))
     d = pytesseract.image_to_data(g, config="--psm 11", output_type=pytesseract.Output.DICT)
     lines = {}
@@ -203,40 +234,116 @@ def ocr_lines(img, scale=2):
     return [(" ".join(w), x0, y0, x1 - x0, y1 - y0) for w, x0, y0, x1, y1 in lines.values()]
 
 
+def ocr_tiles(img, scale=2, cols=4, rows=3, overlap=100, thrs=(None, 150)):
+    """OCR po dlazdicich: cela obrazovka najednou cte hure nez mensi vyrezy."""
+    W, H = img.size
+    tw, th = W // cols, H // rows
+    out = []
+    for r in range(rows):
+        for c in range(cols):
+            x0, y0 = max(0, c * tw - overlap), max(0, r * th - overlap)
+            x1, y1 = min(W, (c + 1) * tw + overlap), min(H, (r + 1) * th + overlap)
+            tile = img.crop((x0, y0, x1, y1))
+            for thr in thrs:                      # vic zpusobu predzpracovani = min vynechanych nazvu
+                for text, x, y, w, h in ocr_lines(tile, scale, thr):
+                    gx, gy = x + x0, y + y0
+                    if not any(abs(gx - ax) < 12 and abs(gy - ay) < 12 and (t == text or len(t) >= len(text))
+                               for t, ax, ay, _, _ in out):
+                        out.append((text, gx, gy, w, h))
+    return out
+
+
 # ------------------------------------------------------------------ SKENERY
 STACK_RE = re.compile(r"stack\s*size\W*(\d+)\s*/\s*\d+", re.I)
 
 
-def scan_tooltip(img, ox, oy, prices, debug=False):
-    """Najde hlavicku tooltipu + 'Stack Size: N/M'. Vrati (x, y, text) nebo None."""
+def _dist(cur, x, y, w, h):
+    dx = max(x - cur[0], 0, cur[0] - (x + w))
+    dy = max(y - cur[1], 0, cur[1] - (y + h))
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def scan_tooltip(img, ox, oy, prices, debug=False, cur=None):
+    """Dve veci podle toho, kde je kurzor:
+    - radek seznamu (Angie): uzky pruh kolem kurzoru -> nazev pod kurzorem, stitek ZA nazvem,
+    - tooltip (inventar/stash): hlavicka + 'Stack Size: N/M' -> stitek NAD tooltipem.
+    cur = kurzor v souradnicich snimku."""
     lines = ocr_lines(img)
-    count, hit = 1, None
+    count = 1
     for text, x, y, tw, th in lines:
         m = STACK_RE.search(text)
         if m:
             count = int(m.group(1))
-    for text, x, y, tw, th in lines[:30]:
+    # 1) radek pod kurzorem (jen kdyz neni videt 'Stack Size', tj. nejde o tooltip stackovatelneho itemu)
+    if cur and count == 1:
+        sx0, sy0 = max(0, cur[0] - 300), max(0, cur[1] - 45)
+        strip = img.crop((sx0, sy0, min(img.width, cur[0] + 300), min(img.height, cur[1] + 45)))
+        best = None
+        for sc, thr in ((3, None), (2, None), (3, 150), (3, 120)):
+            for text, x, y, tw, th in ocr_lines(strip, sc, thr):
+                name = match_name(text, prices.names)
+                if debug:
+                    print(f"[radek x{sc} thr={thr}] {text!r} -> {name}")
+                if name:
+                    d = _dist((cur[0] - sx0, cur[1] - sy0), x, y, tw, th)
+                    if d <= 70 and (best is None or d < best[0]):
+                        best = (d, name, x + sx0, y + sy0, tw, th)
+            if best:
+                break
+        if best:
+            _, name, x, y, tw, th = best
+            return (ox + x + tw + 10, oy + y - 2, prices.fmt(name))
+    # 2) tooltip: hlavicka je nejvyssi nalezeny nazev
+    matches = []
+    for text, x, y, tw, th in lines:
         name = match_name(text, prices.names)
         if debug:
             print(f"[tooltip] {text!r} -> {name}")
         if name:
-            hit = (ox + x, oy + y - 34, prices.fmt(name, count))
-            break
-    return hit
+            matches.append((name, x, y, tw, th))
+    if not matches:
+        return None
+    name, x, y, tw, th = min(matches, key=lambda m: m[2])
+    return (ox + x, oy + y - 34, prices.fmt(name, count))
 
 
 def scan_list(img, ox, oy, prices, debug=False):
     """Okno se seznamem (Angie, runestone...): kdyz je na obrazovce >= MIN_LIST_MATCHES
     ruznych nazvu, ke kazdemu pripise cenu. Vrati [(x, y, text)]."""
-    res, seen = [], set()
-    for text, x, y, tw, th in ocr_lines(img, scale=2):
+    lines = sorted(ocr_tiles(img), key=lambda l: (l[2], l[1]))
+    cands, used = [], set()        # (skore, nazev, x_zacatku, y, x_konce)
+    for i, (text, x, y, tw, th) in enumerate(lines):
         name = match_name(text, prices.names)
         if name:
-            seen.add(name)
-            res.append((ox + x + tw + 10, oy + y - 2, prices.fmt(name)))
-            if debug:
-                print(f"[seznam] {text!r} -> {name}")
-    return res if len(seen) >= MIN_LIST_MATCHES else []
+            used.add(i)
+            cands.append((match_name.score, name, x, y, x + tw))
+    # dvouradkove nazvy ("Greater Orb of" / "II Augmentation")
+    for i, (t1, x1, y1, w1, h1) in enumerate(lines):
+        if i in used:
+            continue
+        for j in range(i + 1, min(i + 8, len(lines))):
+            t2, x2, y2, w2, h2 = lines[j]
+            if j in used or not (y1 + h1 - 3 <= y2 <= y1 + h1 + h1) or abs(x2 - x1) > 45:
+                continue
+            name = match_name(t1 + " " + t2, prices.names, 0.92)
+            if name:
+                used.update((i, j))
+                cands.append((match_name.score, name, x2, y2, x2 + w2))
+                break
+    # nejlepsi skore vyhrava; kandidat na stejnem miste jako uz prijaty se zahodi
+    accepted = []
+    for sc, name, x, y, xe in sorted(cands, key=lambda c: -c[0]):
+        if any(abs(x - a[2]) < 70 and abs(y - a[3]) < 16 for a in accepted):
+            continue
+        if sc < 1.0 and any(a[1] == name and a[0] >= 1.0 for a in accepted):
+            continue                      # nejista shoda jmena, ktere uz mame jistě jinde
+        accepted.append((sc, name, x, y, xe))
+        if debug:
+            print(f"[seznam] {name} ({sc:.2f}) @ {x},{y}")
+    seen = {a[1] for a in accepted}
+    if len(seen) < MIN_LIST_MATCHES:
+        return []
+    return [(ox + xe + 10, oy + y - 2, prices.fmt(name)) for sc, name, x, y, xe in accepted]
 
 
 user32 = ctypes.windll.user32 if sys.platform == "win32" else None
@@ -306,7 +413,8 @@ class Scanner(threading.Thread):
         w, h = TOOLTIP_BOX
         box = {"left": max(mon["left"], pos[0] - w // 2), "top": max(mon["top"], pos[1] - h // 2),
                "width": w, "height": h}
-        hit = scan_tooltip(self.grab(sct, box), box["left"], box["top"], self.prices, self.debug)
+        hit = scan_tooltip(self.grab(sct, box), box["left"], box["top"], self.prices, self.debug,
+                           (pos[0] - box["left"], pos[1] - box["top"]))
         self.tooltip = [hit] if hit else []
         self.t_tooltip = time.time()
         self.push()
@@ -319,7 +427,8 @@ class Scanner(threading.Thread):
 
     def run(self):
         import mss
-        sct = mss.mss()
+        sct = getattr(mss, "MSS", None) or mss.mss
+        sct = sct()
         mon = sct.monitors[1]
         k_tip, k_list = Edge(HOTKEY_TOOLTIP), Edge(HOTKEY_LIST)
         k_pause, k_quit = Edge(HOTKEY_PAUSE), Edge(HOTKEY_QUIT)
@@ -475,6 +584,9 @@ def main():
     import pytesseract
     pytesseract.pytesseract.tesseract_cmd = find_tesseract()
 
+    if not ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\PoE2PriceOverlaySingle") or ctypes.GetLastError() == 183:
+        print("Uz bezi jina instance (F10 ji ukonci).")
+        return
     prices = Prices()
     prices.load_cache()
     out_q = queue.Queue()
