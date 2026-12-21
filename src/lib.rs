@@ -29,6 +29,8 @@ pub struct Badge {
     pub small: bool,
     /// x je pravy okraj stitku (jinak levy)
     pub right: bool,
+    /// x je stred stitku (stash: stitek presne pod polickem, nikdy sirsi nez policko)
+    pub center: bool,
 }
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -125,6 +127,6 @@ pub fn spawn_price_thread(sh: Arc<Shared>) {
 
 impl Badge {
     pub fn new(x: i32, y: i32, text: impl Into<String>) -> Self {
-        Badge { x, y, text: text.into(), small: false, right: false }
+        Badge { x, y, text: text.into(), small: false, right: false, center: false }
     }
 }

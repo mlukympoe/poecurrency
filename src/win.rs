@@ -213,10 +213,25 @@ unsafe fn paint_overlay(hwnd: HWND) {
         let (op, ob) = (SelectObject(mem, pen.into()), SelectObject(mem, brush.into()));
         SetBkMode(mem, TRANSPARENT);
         SetTextColor(mem, rgb(0xff, 0xd5, 0x4a));
+        let (f8, f7) = (mk(8), mk(7));
         for b in badges.iter().filter(|b| !b.text.is_empty()) {
-            let of = SelectObject(mem, if b.small { f_small } else { f_big }.into());
             let t: Vec<u16> = b.text.encode_utf16().collect();
             let mut sz = SIZE::default();
+            if b.center {
+                // stash: stitek vycentrovany pod polickem (58 px rozteč), nikdy sirsi nez policko
+                let of = SelectObject(mem, f8.into());
+                let _ = GetTextExtentPoint32W(mem, &t, &mut sz);
+                if sz.cx + 6 > 56 {
+                    SelectObject(mem, f7.into());
+                    let _ = GetTextExtentPoint32W(mem, &t, &mut sz);
+                }
+                let (tx, ty) = (b.x - sz.cx / 2, b.y);
+                let _ = Rectangle(mem, tx - 3, ty - 1, tx + sz.cx + 3, ty + sz.cy + 1);
+                let _ = TextOutW(mem, tx, ty, &t);
+                SelectObject(mem, of);
+                continue;
+            }
+            let of = SelectObject(mem, if b.small { f_small } else { f_big }.into());
             let _ = GetTextExtentPoint32W(mem, &t, &mut sz);
             let tx = if b.right { b.x - 6 - sz.cx } else { b.x + 6 };
             let ty = b.y + 3;
@@ -230,6 +245,8 @@ unsafe fn paint_overlay(hwnd: HWND) {
         let _ = DeleteObject(brush.into());
         let _ = DeleteObject(f_small.into());
         let _ = DeleteObject(f_big.into());
+        let _ = DeleteObject(f8.into());
+        let _ = DeleteObject(f7.into());
     }
     let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
     SelectObject(mem, old);

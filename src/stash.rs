@@ -245,7 +245,9 @@ pub fn find_cells(img: &RgbImage, region: (u32, u32, u32, u32), thr: f32) -> Vec
     let integ = Integral::new(&mask, rw, rh);
     let (band, grow) = (4usize, 4usize);
     let mut found: Vec<(f32, i32, i32)> = Vec::new();
-    for s in [49usize, 50, 51] {
+    // inset 4: policka se zlatym okrajem (vyssi tier essenci apod.) - okraj neni modry, modre pozadi zacina az uvnitr
+    for (inset, s0) in [(0usize, 49usize), (0, 50), (0, 51), (4, 49), (4, 50), (4, 51)] {
+        let s = s0 - 2 * inset;
         let n = s + 2 * grow;
         if rw < n || rh < n {
             continue;
@@ -260,7 +262,8 @@ pub fn find_cells(img: &RgbImage, region: (u32, u32, u32, u32), thr: f32) -> Vec
                 let s_core = integ.sum(px + grow + band, py + grow + band, core, core);
                 let score = (s_in - s_core) / n_in - (s_out - s_in) / n_out;
                 if score >= thr {
-                    found.push((score, (px + x0 as usize + 4) as i32, (py + y0 as usize + 4) as i32));
+                    let prio = if inset == 0 { 1.0 } else { 0.0 }; // bez zlateho okraje ma prednost
+                    found.push((score + prio, (px + x0 as usize + grow - inset) as i32, (py + y0 as usize + grow - inset) as i32));
                 }
             }
         }
@@ -444,6 +447,9 @@ pub fn scan_stash(img: &RgbImage, ox: i32, oy: i32, prices: &Prices, bank: &Icon
             }
         }
         if bs < SIM_MIN {
+            if debug {
+                crate::log!("[stash] {x},{y} preskoceno: nejlepsi {} sim={bs:.2}", bd.names[bi]);
+            }
             continue;
         }
         let cell = crop(img, x, y, CELL, CELL);
@@ -491,8 +497,9 @@ pub fn scan_stash(img: &RgbImage, ox: i32, oy: i32, prices: &Prices, bank: &Icon
         if debug {
             crate::log!("[stash] {x},{y} {} sim={bs:.2} marks={marks} pocet={cnt:?} -> {txt}", pick[0]);
         }
-        let mut b = Badge::new(ox + x, oy + y + CELL as i32 - 17, txt);
+        let mut b = Badge::new(ox + x + CELL as i32 / 2, oy + y + CELL as i32 - 15, txt);
         b.small = true;
+        b.center = true;
         out.push(b);
     }
     Some(out)
