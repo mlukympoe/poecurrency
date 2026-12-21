@@ -4,3 +4,7 @@ icons/
 prices_cache.json
 poe2_overlay.log
 __pycache__/
+
+target/
+settings.json
+debug_*.png

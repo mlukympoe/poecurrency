@@ -1,22 +1,41 @@
 name: build-exe
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".github/workflows/build.yml"
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      APP_VERSION: 0.1.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -r requirements.txt pyinstaller
-      - run: pyinstaller --onedir --noconsole --name PoE2PriceOverlay poe2_price_overlay.py
+      - name: Build (Rust, release)
+        run: cargo build --release --locked --bin PoE2PriceOverlay
       - run: choco install tesseract -y
-      - shell: pwsh
+      - name: Package
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/pkg | Out-Null
-          Copy-Item dist/PoE2PriceOverlay dist/pkg/PoE2PriceOverlay -Recurse
-          Copy-Item "C:\Program Files\Tesseract-OCR" dist/pkg/PoE2PriceOverlay/tesseract -Recurse
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PoE2PriceOverlay
-          path: dist/pkg
+          $d = "dist/PoE2PriceOverlay"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item target/release/PoE2PriceOverlay.exe $d
+          Copy-Item "C:\Program Files\Tesseract-OCR" "$d/tesseract" -Recurse
+          Compress-Archive -Path $d -DestinationPath dist/PoE2PriceOverlay-full.zip
+          Copy-Item target/release/PoE2PriceOverlay.exe dist/PoE2PriceOverlay.exe
+      - name: Release (the program updates itself from this)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$env:APP_VERSION" dist/PoE2PriceOverlay.exe dist/PoE2PriceOverlay-full.zip `
+            --title "v$env:APP_VERSION" `
+            --notes "PoE2 Price Overlay v$env:APP_VERSION. PoE2PriceOverlay.exe = just the program (used by auto-update); PoE2PriceOverlay-full.zip = complete package with Tesseract (first install)."
