@@ -2,3 +2,5 @@ requests
 mss
 pillow
 pytesseract
+numpy
+opencv-python-headless

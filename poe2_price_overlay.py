@@ -158,7 +158,7 @@ class Prices:
 
 
 # ------------------------------------------------------------------ OCR + SHODA
-ROMAN = {"i", "ii", "iii", "iv", "v"}
+ROMAN = {"i", "ii", "iii", "iv", "v", "il", "ll", "l", "lll"}
 
 
 def norm(s):
@@ -316,34 +316,179 @@ def scan_list(img, ox, oy, prices, debug=False):
         name = match_name(text, prices.names)
         if name:
             used.add(i)
-            cands.append((match_name.score, name, x, y, x + tw))
+            cands.append((match_name.score, name, x, y, x + tw, th))
     # dvouradkove nazvy ("Greater Orb of" / "II Augmentation")
     for i, (t1, x1, y1, w1, h1) in enumerate(lines):
         if i in used:
             continue
-        for j in range(i + 1, min(i + 8, len(lines))):
+        for j in range(i + 1, min(i + 16, len(lines))):
             t2, x2, y2, w2, h2 = lines[j]
-            if j in used or not (y1 + h1 - 3 <= y2 <= y1 + h1 + h1) or abs(x2 - x1) > 45:
+            if j in used or not (y1 + h1 - 3 <= y2 <= y1 + h1 + h1) or abs(x2 - x1) > 110:
                 continue
-            name = match_name(t1 + " " + t2, prices.names, 0.92)
+            name = match_name(t1 + " " + t2, prices.names, 0.88)
             if name:
                 used.update((i, j))
-                cands.append((match_name.score, name, x2, y2, x2 + w2))
+                cands.append((match_name.score, name, x2, y2, x2 + w2, h2))
                 break
     # nejlepsi skore vyhrava; kandidat na stejnem miste jako uz prijaty se zahodi
     accepted = []
-    for sc, name, x, y, xe in sorted(cands, key=lambda c: -c[0]):
+    for sc, name, x, y, xe, th in sorted(cands, key=lambda c: -c[0]):
         if any(abs(x - a[2]) < 70 and abs(y - a[3]) < 16 for a in accepted):
             continue
+        if any(a[1] == name and abs(x - a[2]) < 140 and abs(y - a[3]) < 32 for a in accepted):
+            continue                      # stejny nazev v teze bunce (prekryv dlazdic)
         if sc < 1.0 and any(a[1] == name and a[0] >= 1.0 for a in accepted):
             continue                      # nejista shoda jmena, ktere uz mame jistě jinde
-        accepted.append((sc, name, x, y, xe))
+        accepted.append((sc, name, x, y, xe, th))
         if debug:
             print(f"[seznam] {name} ({sc:.2f}) @ {x},{y}")
     seen = {a[1] for a in accepted}
     if len(seen) < MIN_LIST_MATCHES:
+        return [], []
+    badges = [(ox + xe + 10, oy + y - 2, prices.fmt(name)) for sc, name, x, y, xe, th in accepted]
+    entries = [(name, x, y + th // 2) for sc, name, x, y, xe, th in accepted if sc >= 1.0]
+    return badges, entries
+
+
+# ------------------------------------------------------------------ IKONY (stash, inventar)
+# Ve stashi jsou jen ikony bez nazvu. Program se je nauci z okna Angie (tam je ikona vedle nazvu):
+# stiskni F7 v Angie na kazde kategorii (Currency, Essences, ...). Pak F7 ve stashi/inventari
+# najde stejne ikony na obrazovce, precte pocet kusu a ukaze cenu.
+ICON_DIR = APP_DIR / "icons"
+ICON_ROW = (-42, -18, -4, 18)     # ikona v seznamu relativne k (zacatek textu, stred radku)
+ICON_SCALES = (1.3, 1.35, 1.4, 1.45)   # stash/inventar maji vetsi ikony nez seznam v Angie
+ICON_THRESHOLD = 0.88
+ICON_SURE = 0.92                  # pod touto shodou se u ceny zobrazi "~" (nejista shoda)
+# kde se ikony hledaji (podily obrazovky x0, y0, x1, y1): mrizka stashe vlevo, mrizka inventare vpravo
+ICON_REGIONS = ((0.0, 0.09, 0.33, 0.70), (0.675, 0.52, 1.0, 0.78))
+ICON_SKIP_TOP = 0.36              # horni cast ikony (cisla poctu) se pri porovnani vynecha
+
+
+def _slug(name):
+    return re.sub(r"[^a-z0-9]+", "_", name).strip("_")
+
+
+def learn_icons(img, entries):
+    """Ulozi ikony ze seznamu (jen jisty nazev). Vraci pocet novych."""
+    ICON_DIR.mkdir(exist_ok=True)
+    idx_file = ICON_DIR / "icons.json"
+    idx = json.loads(idx_file.read_text(encoding="utf-8")) if idx_file.exists() else {}
+    new = 0
+    for name, x, yc in entries:
+        fn = _slug(name) + ".png"
+        box = (x + ICON_ROW[0], yc + ICON_ROW[1], x + ICON_ROW[2], yc + ICON_ROW[3])
+        if fn in idx or box[0] < 0 or box[1] < 0 or box[2] > img.width or box[3] > img.height:
+            continue
+        img.crop(box).save(ICON_DIR / fn)
+        idx[fn] = name
+        new += 1
+    if new:
+        idx_file.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+    return new
+
+
+def load_icons():
+    import cv2
+    idx_file = ICON_DIR / "icons.json"
+    if not idx_file.exists():
         return []
-    return [(ox + xe + 10, oy + y - 2, prices.fmt(name)) for sc, name, x, y, xe in accepted]
+    idx = json.loads(idx_file.read_text(encoding="utf-8"))
+    lib = []
+    for fn, name in idx.items():
+        im = cv2.imread(str(ICON_DIR / fn), cv2.IMREAD_COLOR)
+        if im is not None:
+            lib.append((name, im))
+    return lib
+
+
+def _match_one(scr, im, scale, regions):
+    import cv2
+    h, w = im.shape[:2]
+    t = cv2.resize(im, (max(8, int(w * scale)), max(8, int(h * scale))), interpolation=cv2.INTER_AREA)
+    top = int(t.shape[0] * ICON_SKIP_TOP)
+    tpl = cv2.GaussianBlur(t[top:, :], (3, 3), 0)        # rozmazani: odolnejsi vuci zmene velikosti
+    out = []
+    for x0, y0, x1, y1 in regions:
+        band = scr[y0:y1, x0:x1]
+        if band.shape[0] < tpl.shape[0] or band.shape[1] < tpl.shape[1]:
+            continue
+        res = cv2.matchTemplate(band, tpl, cv2.TM_CCOEFF_NORMED)
+        for _ in range(8):
+            _, mx, _, loc = cv2.minMaxLoc(res)
+            if mx < ICON_THRESHOLD:
+                break
+            px, py = loc
+            out.append((float(mx), x0 + px, y0 + py - top, t.shape[1], t.shape[0]))
+            res[max(0, py - 12):py + 13, max(0, px - 12):px + 13] = -1
+    return out
+
+
+def find_icons(img, lib):
+    """Vrati [(nazev, skore, x, y, w, h)] - ikony nalezene na obrazovce (nejlepsi shoda na miste)."""
+    import cv2
+    import numpy as np
+    scr = cv2.GaussianBlur(cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR), (3, 3), 0)
+    H, W = scr.shape[:2]
+    regions = [(int(a * W), int(b * H), int(c * W), int(d * H)) for a, b, c, d in ICON_REGIONS]
+    best_scale, best_sum = ICON_SCALES[len(ICON_SCALES) // 2], -1
+    for sc in ICON_SCALES:
+        tot = sum(max([m[0] for m in _match_one(scr, im, sc, regions)] or [0]) for _, im in lib[:12])
+        if tot > best_sum:
+            best_scale, best_sum = sc, tot
+    hits = []
+    for name, im in lib:
+        for sc, x, y, w, h in _match_one(scr, im, best_scale, regions):
+            hits.append((sc, name, x, y, w, h))
+    hits.sort(key=lambda t: -t[0])
+    acc = []
+    for sc, name, x, y, w, h in hits:
+        if any(abs(x - a[2]) < 26 and abs(y - a[3]) < 26 for a in acc):
+            continue
+        acc.append((sc, name, x, y, w, h))
+    return [(name, sc, x, y, w, h) for sc, name, x, y, w, h in acc]
+
+
+def read_counts(img, found):
+    """Precte pocet kusu z leveho horniho rohu kazde ikony (bily text s ciernym okrajem)."""
+    import pytesseract
+    from PIL import ImageOps
+    out = []
+    for name, sc, x, y, w, h in found:
+        c = img.crop((max(0, x - 2), max(0, y - 2), x + int(w * 0.85), y + int(h * 0.38)))
+        n = ""
+        for thr in (170, 150, 190, 130, 210):
+            g = ImageOps.grayscale(c).point(lambda v, t=thr: 0 if v > t else 255)
+            g = g.resize((g.width * 4, g.height * 4))
+            t = pytesseract.image_to_string(g, config="--psm 7 -c tessedit_char_whitelist=0123456789")
+            n = re.sub(r"\D", "", t)
+            if n:
+                break
+        out.append(int(n) if n else None)       # None = cislo se nepodarilo precist
+    return out
+
+
+def scan_icons(img, ox, oy, prices, debug=False):
+    lib = load_icons()
+    if not lib:
+        return None
+    found = find_icons(img, lib)
+    counts = read_counts(img, found)
+    out = []
+    for (name, sc, x, y, w, h), n in zip(found, counts):
+        ex = prices.ex_of(name)
+        if ex is None:
+            continue
+        if n is None:
+            txt = f"{ex:.2f} Ex x?"                     # cena za kus, pocet nezname
+        else:
+            total = ex * n
+            txt = f"{total:.0f} Ex" if total >= 100 else f"{total:.2f} Ex"
+        if sc < ICON_SURE:
+            txt = "~" + txt
+        if debug:
+            print(f"[ikona] {name} x{n} ({sc:.2f}) -> {txt}")
+        out.append((ox + x, oy + y + h - 20, txt, "small"))
+    return out
 
 
 user32 = ctypes.windll.user32 if sys.platform == "win32" else None
@@ -403,12 +548,19 @@ class Scanner(threading.Thread):
     def push(self):
         self.q.put(self.tooltip + self.listing)
 
+    def hide_badges(self):
+        """Stitky se pri snimani skryji, aby neprekryvaly text pod sebou (a OCR necetlo vlastni stitky)."""
+        if self.tooltip or self.listing:
+            self.q.put([])
+            time.sleep(0.2)
+
     def grab(self, sct, box):
         from PIL import Image
         shot = sct.grab(box)
         return Image.frombytes("RGB", shot.size, shot.rgb)
 
     def do_tooltip(self, sct, mon):
+        self.hide_badges()
         pos = cursor()
         w, h = TOOLTIP_BOX
         box = {"left": max(mon["left"], pos[0] - w // 2), "top": max(mon["top"], pos[1] - h // 2),
@@ -421,7 +573,20 @@ class Scanner(threading.Thread):
         return pos
 
     def do_list(self, sct, mon):
-        self.listing = scan_list(self.grab(sct, mon), mon["left"], mon["top"], self.prices, self.debug)
+        self.hide_badges()
+        img = self.grab(sct, mon)
+        badges, entries = scan_list(img, mon["left"], mon["top"], self.prices, self.debug)
+        if badges:                                   # okno se seznamem (Angie): ceny + uceni ikon
+            n = learn_icons(img, entries)
+            if n:
+                print(f"[ikony] nove nauceno: {n}")
+            self.listing = badges
+        else:                                        # stash / inventar: rozpoznavani podle ikon
+            res = scan_icons(img, mon["left"], mon["top"], self.prices, self.debug)
+            if res is None:
+                x, y = cursor()
+                res = [(x + 20, y + 20, "Nejdriv F7 v okne Angie (nauceni ikon)")]
+            self.listing = res
         self.t_listing = time.time()
         self.push()
 
@@ -439,8 +604,9 @@ class Scanner(threading.Thread):
             time.sleep(0.04)
             if k_quit.pressed():
                 print("[konec]")
-                import os
-                os._exit(0)
+                self.q.put("QUIT")                              # slusne zavrit okno overlaye
+                threading.Timer(1.5, lambda: __import__("os")._exit(0)).start()   # pojistka
+                return
             if k_pause.pressed():
                 self.paused = not self.paused
                 print("[pauza]" if self.paused else "[bezi]")
@@ -525,13 +691,18 @@ def run_overlay(out_q):
                 badges = out_q.get_nowait()
         except queue.Empty:
             pass
+        if badges == "QUIT":
+            root.destroy()
+            return
         if badges is not None:
             cv.delete("all")
-            for x, y, text in badges:
+            for b in badges:
+                x, y, text = b[:3]
                 if not text:
                     continue
+                size = 9 if len(b) > 3 else 12
                 t = cv.create_text(x + 6, y + 3, text=text, anchor="nw", fill="#ffd54a",
-                                   font=("Segoe UI", 12, "bold"))
+                                   font=("Segoe UI", size, "bold"))
                 x0, y0, x1, y1 = cv.bbox(t)
                 r = cv.create_rectangle(x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill="#111111", outline="#c8a24a")
                 cv.tag_raise(t, r)
@@ -553,7 +724,9 @@ def test_image(path):
         prices.refresh()
     img = Image.open(path).convert("RGB")
     print("--- jako tooltip:", scan_tooltip(img, 0, 0, prices, True))
-    print("--- jako seznam:", scan_list(img, 0, 0, prices, True))
+    badges, entries = scan_list(img, 0, 0, prices, True)
+    print("--- jako seznam:", badges)
+    print("--- jako ikony:", scan_icons(img, 0, 0, prices, True))
 
 
 def find_tesseract():
@@ -594,6 +767,8 @@ def main():
     print(f"Bezi. Tooltip: {HOTKEY_TOOLTIP}, seznam: {HOTKEY_LIST}, pauza: {HOTKEY_PAUSE}, konec: {HOTKEY_QUIT}. "
           "Hru nech v rezimu Windowed Fullscreen.")
     run_overlay(out_q)
+    import os
+    os._exit(0)          # jistota: zadne vlakno ani podproces nesmi zustat bezet
 
 
 if __name__ == "__main__":
