@@ -4,6 +4,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 const BASE: &str = "https://poe.ninja/poe2/api/economy";
+const STASH_BASE: &str = "https://poe.ninja/poe2/api/economy/stash/current/item";
+/// unikaty a tablety (ceny z obchodu, ne z currency exchange)
+pub const UNIQUE_TYPES: &[&str] = &[
+    "UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks", "UniqueCharms", "UniqueJewels", "UniqueTablets",
+    "PrecursorTablets",
+];
 pub const PRICE_TYPES: &[&str] = &[
     "Currency", "Fragments", "Abyss", "UncutGems", "LineageSupportGems", "Essences", "SoulCores", "Idols", "Runes",
     "Ritual", "Expedition", "Delirium", "Breach", "Verisium", "Forgemarks",
@@ -183,6 +189,40 @@ impl Prices {
                 primary = p;
             }
             std::thread::sleep(Duration::from_millis(700)); // slusnost k poe.ninja
+        }
+        // unikaty: jiny endpoint (stash/item), vice radku pro stejny nazev (varianty) -> bere se nejcastejsi (nejvic nabidek)
+        for t in UNIQUE_TYPES {
+            let mut req = ag.get(&format!("{STASH_BASE}/overview")).query("league", &league).query("type", t);
+            if let Some(e) = self.etags.get(*t) {
+                if !e.is_empty() {
+                    req = req.header("If-None-Match", e);
+                }
+            }
+            let Ok(mut resp) = req.call() else { continue };
+            let st = resp.status().as_u16();
+            if st == 304 {
+                continue;
+            }
+            if st != 200 {
+                crate::log!("[ceny] {t}: HTTP {st}");
+                continue;
+            }
+            let etag = resp.headers().get("ETag").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let Ok(j) = resp.body_mut().read_json::<serde_json::Value>() else { continue };
+            self.etags.insert(t.to_string(), etag);
+            let mut best: HashMap<String, (u64, f64)> = HashMap::new();
+            for l in j.get("lines").and_then(|l| l.as_array()).into_iter().flatten() {
+                let (Some(n), Some(v)) = (l.get("name").and_then(|v| v.as_str()), l.get("primaryValue").and_then(|v| v.as_f64())) else { continue };
+                let lc = l.get("listingCount").and_then(|v| v.as_u64()).unwrap_or(0);
+                let e = best.entry(n.to_lowercase()).or_insert((0, v));
+                if lc >= e.0 {
+                    *e = (lc, v);
+                }
+            }
+            for (n, (_, v)) in best {
+                raw.entry(n).or_insert(v); // menu (currency apod.) se neprepisuje
+            }
+            std::thread::sleep(Duration::from_millis(700));
         }
         self.set(raw, primary);
         self.updated = Some(std::time::Instant::now());
