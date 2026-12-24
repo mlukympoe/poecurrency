@@ -7,6 +7,8 @@ use image::{imageops, RgbImage};
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// v seznamech prisnejsi shoda nazvu (useknuty text '1x Warding Rune of' se nesmi priradit k jinemu nazvu)
+const LIST_CUTOFF: f32 = 0.9;
 const MIN_LIST_MATCHES: usize = 3; // kolik ruznych znamych nazvu musi byt na obrazovce, aby se to brelo jako seznam
 const TOOLTIP_BOX: (u32, u32) = (900, 700); // oblast kolem kurzoru, kde se hleda tooltip
 
@@ -88,6 +90,7 @@ struct Cand {
     x: i32,
     y: i32,
     h: i32,
+    xe: i32,
     two: bool,
 }
 
@@ -109,9 +112,9 @@ pub fn scan_list(img: &RgbImage, ox: i32, oy: i32, prices: &Prices, debug: bool)
         if letters > 0 && upper * 2 > letters {
             continue;
         }
-        if let Some((name, score)) = match_name(&l.text, &prices.names, MATCH_CUTOFF) {
+        if let Some((name, score)) = match_name(&l.text, &prices.names, LIST_CUTOFF) {
             used.insert(i);
-            cands.push(Cand { score, name, x: l.x, y: l.y, h: l.h, two: false });
+            cands.push(Cand { score, name, x: l.x, y: l.y, h: l.h, xe: l.x + l.w, two: false });
         }
     }
     // dvouradkove nazvy ("Greater Orb of" / "II Augmentation")
@@ -128,7 +131,7 @@ pub fn scan_list(img: &RgbImage, ox: i32, oy: i32, prices: &Prices, debug: bool)
             if let Some((name, score)) = match_name(&format!("{} {}", l1.text, l2.text), &prices.names, 0.88) {
                 used.insert(i);
                 used.insert(j);
-                cands.push(Cand { score, name, x: l2.x, y: l2.y, h: l2.h, two: true });
+                cands.push(Cand { score, name, x: l2.x, y: l2.y, h: l2.h, xe: l2.x + l2.w, two: true });
                 break;
             }
         }
@@ -170,6 +173,20 @@ pub fn scan_list(img: &RgbImage, ox: i32, oy: i32, prices: &Prices, debug: bool)
         let nxt = cols.iter().find(|&&v| v > c + 100);
         nxt.map_or((c as f32 + pitch) as i32, |&n| n) - 50
     };
+    // Seznam v jednom sloupci (napr. Runeshape): nazvy jsou pod sebou (casto zarovnane doprava), zadne dva na stejne
+    // vysce -> stitek hned ZA koncem nazvu, svisle na jeho radku (sloupce podle zacatku textu tu nedavaji smysl).
+    let single_col = !acc.iter().enumerate().any(|(i, a)| acc.iter().skip(i + 1).any(|b| (a.y - b.y).abs() < 12 && (a.x - b.x).abs() > 100));
+    if single_col {
+        return acc
+            .iter()
+            .filter_map(|a| {
+                let t = prices.fmt(&a.name, 1)?;
+                let mut b = Badge::new(ox + a.xe - 2, oy + a.y + a.h / 2 - 9, t);
+                b.small = true;
+                Some(b)
+            })
+            .collect();
+    }
     acc.iter()
         .filter_map(|a| {
             let t = prices.fmt(&a.name, 1)?;
